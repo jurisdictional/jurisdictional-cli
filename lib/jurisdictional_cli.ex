@@ -1525,9 +1525,9 @@ defmodule JurisdictionalCli do
             {:error, @exit_response}
         end
 
-      {:ok, _session, 401, body, _} ->
+      {:ok, session, 401, body, _} ->
         write_raw(opts, body)
-        write(opts, :stderr, "This route needs a token. Run jurisdictional login.\n")
+        write(opts, :stderr, unauthorized_text(opts, session, "/api/mcp/tools", body))
         {:error, @exit_auth}
 
       {:ok, _session, _status, body, _} ->
@@ -1636,10 +1636,6 @@ defmodule JurisdictionalCli do
     end
   end
 
-  defp raw_finish(opts, {:ok, _session, status, body, headers}, globals, request) do
-    raw_finish(opts, {:ok, status, body, headers}, globals, request)
-  end
-
   defp raw_finish(opts, {:error, code, message}, _globals, _request) do
     write(opts, :stderr, message)
     code
@@ -1651,14 +1647,14 @@ defmodule JurisdictionalCli do
         write(opts, :stderr, "request failed: #{inspect(reason)}\n")
         @exit_network
 
-      {:ok, status, body, headers} ->
+      {:ok, session, status, body, headers} ->
         note_rate_limit(opts, headers)
         write_body(opts, body, globals.json or not opts[:tty?])
         saved = save_response(opts, globals, request, {status, body, headers})
 
         cond do
           status == 401 ->
-            write(opts, :stderr, "This route needs a token. Run jurisdictional login.\n")
+            write(opts, :stderr, unauthorized_text(opts, session, request.path, body))
             @exit_auth
 
           status in 200..299 and saved == :ok ->
@@ -1669,6 +1665,43 @@ defmodule JurisdictionalCli do
         end
     end
   end
+
+  # A 401 for a missing token and one for a refused token need different fixes.
+  defp unauthorized_text(_opts, _session, "/api/v1/sourcing" <> _rest, _body) do
+    "This route takes the sourcing key (SOURCING_API_KEY on the server). Pass it with --token.\n"
+  end
+
+  defp unauthorized_text(_opts, %{token: token}, _path, _body) when token in [nil, ""] do
+    "This route needs a token. Run jurisdictional login.\n"
+  end
+
+  defp unauthorized_text(opts, session, _path, body) do
+    "The server refused the token from #{source_name(session.source)}#{refusal_reason(body)}.\n" <>
+      refused_fix(session.source, Client.credential_sources(opts, session.globals))
+  end
+
+  defp refusal_reason(body) do
+    case Jason.decode(body) do
+      {:ok, %{"error" => %{"message" => message}}} when is_binary(message) -> ": #{message}"
+      _ -> ""
+    end
+  end
+
+  defp refused_fix(source, sources) when source in [:flag, :env] do
+    drop = if source == :flag, do: "Leave out --token", else: "Unset JURISDICTIONAL_TOKEN"
+
+    case sources -- [source] do
+      [next | _] -> "#{drop} to use #{source_name(next)}.\n"
+      [] -> "#{drop}, then run jurisdictional login.\n"
+    end
+  end
+
+  defp refused_fix(_source, _sources), do: "Run jurisdictional login.\n"
+
+  defp source_name(:flag), do: "--token"
+  defp source_name(:env), do: "JURISDICTIONAL_TOKEN in your environment"
+  defp source_name(:login), do: "jurisdictional login (~/.jurisdictional/credentials.json)"
+  defp source_name(:token_file), do: "~/.jurisdictional/token"
 
   defp refuse_token_save(code, opts, %{save: dir}) when is_binary(dir) do
     write(opts, :stderr, "not saving a response that contains a token\n")
