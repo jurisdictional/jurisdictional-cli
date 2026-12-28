@@ -53,6 +53,9 @@ MIX_ENV=prod mix release          # _build/prod/rel/jurisdictional_cli, carries 
 It then writes `~/.jurisdictional/credentials.json` at mode 600.
 It does not write `~/.jurisdictional/token`.
 The CLI never asks for your password.
+`jurisdictional auth status` names the login or token in use and checks that it works, without printing it.
+The first one found is used: `--token`, `JURISDICTIONAL_TOKEN`, `jurisdictional login`, then `~/.jurisdictional/token`.
+On your own computer, use `login` and leave `JURISDICTIONAL_TOKEN` unset; the variable is for servers and CI.
 `--paste` redeems the refresh token the approval page shows once, for a terminal that cannot wait.
 Type the token at the prompt, where it is not shown, or pipe it on stdin.
 A token on the command line would stay in shell history, so `--paste` does not take one.

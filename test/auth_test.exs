@@ -2,6 +2,7 @@ defmodule JurisdictionalCli.AuthTest do
   use ExUnit.Case, async: true
 
   @revoked ~s({"error":{"code":-32001,"message":"API key has been revoked","data":{"reason":"revoked"}}})
+  @me ~s({"data":{"email":"ada@example.com","role":"admin"}})
 
   describe "a 401" do
     test "with no token says to sign in" do
@@ -49,6 +50,67 @@ defmodule JurisdictionalCli.AuthTest do
 
       assert code == 4
       assert err =~ "sourcing key"
+    end
+  end
+
+  describe "auth status" do
+    test "names the account, the token in use and the ones it hides, never a token" do
+      home = signed_in_home()
+      File.write!(Path.join(home, ".jurisdictional/token"), "jur_secret_file\n")
+
+      {code, out, err} =
+        invoke(["auth", "status"], respond(200, @me),
+          home: home,
+          env: %{"JURISDICTIONAL_TOKEN" => "jur_secret_env"}
+        )
+
+      assert code == 0, err
+
+      assert out == """
+             Signed in as ada@example.com (admin)
+             Using: JURISDICTIONAL_TOKEN in your environment
+             Not used: jurisdictional login (~/.jurisdictional/credentials.json)
+             Not used: ~/.jurisdictional/token
+             """
+
+      refute out <> err =~ "jur_secret"
+    end
+
+    test "uses the stored login when nothing overrides it" do
+      {code, out, _err} =
+        invoke(["auth", "status"], respond(200, @me), home: signed_in_home())
+
+      assert code == 0
+      assert out =~ "Using: jurisdictional login"
+      refute out =~ "Not used"
+    end
+
+    test "exits 4 when the token is refused" do
+      {code, out, err} =
+        invoke(["auth", "status"], respond(401, @revoked),
+          env: %{"JURISDICTIONAL_TOKEN" => "jur_secret_env"}
+        )
+
+      assert code == 4
+      assert out == ""
+      assert err =~ "refused the token from JURISDICTIONAL_TOKEN"
+    end
+
+    test "exits 4 without calling the server when there is no token" do
+      {code, _out, err} = invoke(["auth", "status"], fn _bypass -> :ok end)
+
+      assert code == 4
+      assert err =~ "Not signed in. Run jurisdictional login."
+    end
+
+    test "rejects other arguments and --save" do
+      assert {2, _out, err} = invoke(["auth"], fn _bypass -> :ok end)
+      assert err =~ "usage: jurisdictional auth status"
+
+      assert {2, _out, err} =
+               invoke(["--save", "unused", "auth", "status"], fn _bypass -> :ok end)
+
+      assert err =~ "does not take --save"
     end
   end
 
