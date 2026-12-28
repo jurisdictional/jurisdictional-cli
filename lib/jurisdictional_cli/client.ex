@@ -21,6 +21,33 @@ defmodule JurisdictionalCli.Client do
     end
   end
 
+  @doc """
+  The credentials on hand, in the order they are used: the first one wins.
+  Names where each is kept, never its value.
+  """
+  def credential_sources(opts, globals) do
+    login =
+      case read_credentials(opts) do
+        {:ok, creds} when is_map(creds) -> creds["access_token"] || creds["refresh_token"]
+        _ -> nil
+      end
+
+    token_file =
+      case read_token_file(opts) do
+        {:ok, token} -> token
+        _ -> nil
+      end
+
+    [
+      flag: globals.token,
+      env: env(opts, "JURISDICTIONAL_TOKEN"),
+      login: login,
+      token_file: token_file
+    ]
+    |> Enum.filter(fn {_source, value} -> is_binary(value) and value != "" end)
+    |> Keyword.keys()
+  end
+
   def delete_credentials(opts) do
     path = Path.join(config_dir(opts), "credentials.json")
 
@@ -59,6 +86,7 @@ defmodule JurisdictionalCli.Client do
         token: nil,
         refresh: nil,
         from_file: false,
+        source: nil,
         opts: opts,
         globals: globals
       }
@@ -117,10 +145,10 @@ defmodule JurisdictionalCli.Client do
 
     cond do
       is_binary(flag) and flag != "" ->
-        {:ok, %{session | token: flag}}
+        {:ok, %{session | token: flag, source: :flag}}
 
       is_binary(env_token) and env_token != "" ->
-        {:ok, %{session | token: env_token}}
+        {:ok, %{session | token: env_token, source: :env}}
 
       true ->
         load_stored(session)
@@ -146,7 +174,7 @@ defmodule JurisdictionalCli.Client do
 
     cond do
       is_binary(access) and access != "" and not expired?(creds, now) ->
-        {:ok, %{session | token: access, refresh: refresh, from_file: true}}
+        {:ok, %{session | token: access, refresh: refresh, from_file: true, source: :login}}
 
       is_binary(refresh) and refresh != "" ->
         session = %{session | token: nil, refresh: refresh, from_file: true}
@@ -178,7 +206,7 @@ defmodule JurisdictionalCli.Client do
         {:ok, %{session | token: nil, from_file: false}}
 
       {:ok, token} ->
-        {:ok, %{session | token: token, refresh: nil, from_file: false}}
+        {:ok, %{session | token: token, refresh: nil, from_file: false, source: :token_file}}
 
       {:error, reason} ->
         {:error, 2, "reading token: #{inspect(reason)}\n"}
@@ -265,7 +293,7 @@ defmodule JurisdictionalCli.Client do
 
         case write_credentials(session.opts, creds) do
           :ok ->
-            {:ok, %{session | token: token, refresh: refresh, from_file: true}}
+            {:ok, %{session | token: token, refresh: refresh, from_file: true, source: :login}}
 
           {:error, reason} ->
             {:error, 2, "storing credentials: #{inspect(reason)}\n"}

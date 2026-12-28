@@ -43,6 +43,7 @@ defmodule JurisdictionalCli do
   This app, not the public record:
     activity                       search and contribution counts for the heatmap
     login                          sign in with a browser
+    auth status                    which login or token is in use, and whether it works
     logout                         DELETE /api/v1/auth/token and drop stored credentials
     me [jurisdictions|officials|contributions|feed|notifications]
     devices list|add|remove ID
@@ -111,11 +112,8 @@ defmodule JurisdictionalCli do
           write(opts, :stdout, "jurisdictional #{@version}\n")
           @exit_ok
 
-        ["login" | cmd] ->
-          login(opts, globals, cmd)
-
-        ["logout" | cmd] ->
-          logout(opts, globals, cmd)
+        [cmd | cmd_args] when cmd in ~w(login logout auth) ->
+          sign_in(opts, globals, cmd, cmd_args)
 
         ["api" | cmd] ->
           api(opts, globals, cmd)
@@ -145,11 +143,11 @@ defmodule JurisdictionalCli do
   end
 
   @commands ~w(juricode jurisdictions agencies services bodies meetings people nearby geo
-               activity login logout me devices sync contributions gather tax sourcing images
+               activity login logout auth me devices sync contributions gather tax sourcing images
                tools tool message api well-known health)
   @subcommands ~w(list get autocomplete at-point scene positions layers jurisdiction person
                   quick submit import next stats results generate add remove officials
-                  contributions feed notifications)
+                  contributions feed notifications status)
 
   # Only names from the lists above, so an argument such as an address never leaves as a command.
   defp command_name([cmd | rest]) when cmd in @commands do
@@ -267,6 +265,10 @@ defmodule JurisdictionalCli do
   defp flag?(_arg), do: false
 
   defp wire(flag), do: String.replace(flag, "-", "_")
+
+  defp sign_in(opts, globals, "login", args), do: login(opts, globals, args)
+  defp sign_in(opts, globals, "logout", args), do: logout(opts, globals, args)
+  defp sign_in(opts, globals, "auth", args), do: auth(opts, globals, args)
 
   defp login(opts, globals, args) do
     if is_binary(globals.token) and globals.token != "" do
@@ -1012,6 +1014,86 @@ defmodule JurisdictionalCli do
     end
   end
 
+  defp auth(opts, _globals, args) when args in [["--help"], ["-h"], ["status", "--help"]] do
+    write(opts, :stdout, """
+    usage: jurisdictional auth status
+
+    Names the login or token in use, asks the server whether it works, and shows whose it is.
+    The first one found is used: --token, JURISDICTIONAL_TOKEN, jurisdictional login,
+    then ~/.jurisdictional/token.
+    No token is printed.
+    Exits 0 when signed in and 4 when not.
+    """)
+
+    @exit_ok
+  end
+
+  defp auth(opts, %{save: dir}, ["status"]) when is_binary(dir) do
+    write(opts, :stderr, "auth status does not take --save\n")
+    @exit_usage
+  end
+
+  defp auth(opts, globals, ["status"]) do
+    with_session(opts, globals, fn
+      %{token: token} when token in [nil, ""] ->
+        write(opts, :stderr, "Not signed in. Run jurisdictional login.\n")
+        @exit_auth
+
+      session ->
+        auth_status(opts, session)
+    end)
+  end
+
+  defp auth(opts, _globals, _args) do
+    write(opts, :stderr, "usage: jurisdictional auth status\n")
+    @exit_usage
+  end
+
+  defp auth_status(opts, session) do
+    case Client.request(session, "GET", "/api/v1/me", %{}, nil) do
+      {:ok, session, 200, body, _headers} ->
+        write(opts, :stdout, "Signed in#{account_text(body)}\n" <> sources_text(opts, session))
+        @exit_ok
+
+      {:ok, session, 401, body, _headers} ->
+        write(opts, :stderr, unauthorized_text(opts, session, "/api/v1/me", body))
+        @exit_auth
+
+      {:ok, _session, status, _body, _headers} ->
+        write(opts, :stderr, "Could not check the token: the server answered #{status}\n")
+        @exit_response
+
+      {:network, reason} ->
+        write(opts, :stderr, "request failed: #{inspect(reason)}\n")
+        @exit_network
+
+      {:error, code, message} ->
+        write(opts, :stderr, message)
+        code
+    end
+  end
+
+  defp account_text(body) do
+    case Jason.decode(body) do
+      {:ok, %{"data" => %{"email" => email} = me}} when is_binary(email) ->
+        role = if is_binary(me["role"]), do: " (#{me["role"]})", else: ""
+        " as #{email}#{role}"
+
+      _ ->
+        ""
+    end
+  end
+
+  defp sources_text(opts, session) do
+    unused = Client.credential_sources(opts, session.globals) -- [session.source]
+
+    [
+      "Using: #{source_name(session.source)}\n"
+      | Enum.map(unused, &"Not used: #{source_name(&1)}\n")
+    ]
+    |> Enum.join()
+  end
+
   defp logout(opts, globals, args) do
     with {:ok, parsed} <- parse_cmd(args) do
       cond do
@@ -1525,9 +1607,9 @@ defmodule JurisdictionalCli do
             {:error, @exit_response}
         end
 
-      {:ok, _session, 401, body, _} ->
+      {:ok, session, 401, body, _} ->
         write_raw(opts, body)
-        write(opts, :stderr, "This route needs a token. Run jurisdictional login.\n")
+        write(opts, :stderr, unauthorized_text(opts, session, "/api/mcp/tools", body))
         {:error, @exit_auth}
 
       {:ok, _session, _status, body, _} ->
@@ -1636,10 +1718,6 @@ defmodule JurisdictionalCli do
     end
   end
 
-  defp raw_finish(opts, {:ok, _session, status, body, headers}, globals, request) do
-    raw_finish(opts, {:ok, status, body, headers}, globals, request)
-  end
-
   defp raw_finish(opts, {:error, code, message}, _globals, _request) do
     write(opts, :stderr, message)
     code
@@ -1651,14 +1729,14 @@ defmodule JurisdictionalCli do
         write(opts, :stderr, "request failed: #{inspect(reason)}\n")
         @exit_network
 
-      {:ok, status, body, headers} ->
+      {:ok, session, status, body, headers} ->
         note_rate_limit(opts, headers)
         write_body(opts, body, globals.json or not opts[:tty?])
         saved = save_response(opts, globals, request, {status, body, headers})
 
         cond do
           status == 401 ->
-            write(opts, :stderr, "This route needs a token. Run jurisdictional login.\n")
+            write(opts, :stderr, unauthorized_text(opts, session, request.path, body))
             @exit_auth
 
           status in 200..299 and saved == :ok ->
@@ -1669,6 +1747,43 @@ defmodule JurisdictionalCli do
         end
     end
   end
+
+  # A 401 for a missing token and one for a refused token need different fixes.
+  defp unauthorized_text(_opts, _session, "/api/v1/sourcing" <> _rest, _body) do
+    "This route takes the sourcing key (SOURCING_API_KEY on the server). Pass it with --token.\n"
+  end
+
+  defp unauthorized_text(_opts, %{token: token}, _path, _body) when token in [nil, ""] do
+    "This route needs a token. Run jurisdictional login.\n"
+  end
+
+  defp unauthorized_text(opts, session, _path, body) do
+    "The server refused the token from #{source_name(session.source)}#{refusal_reason(body)}.\n" <>
+      refused_fix(session.source, Client.credential_sources(opts, session.globals))
+  end
+
+  defp refusal_reason(body) do
+    case Jason.decode(body) do
+      {:ok, %{"error" => %{"message" => message}}} when is_binary(message) -> ": #{message}"
+      _ -> ""
+    end
+  end
+
+  defp refused_fix(source, sources) when source in [:flag, :env] do
+    drop = if source == :flag, do: "Leave out --token", else: "Unset JURISDICTIONAL_TOKEN"
+
+    case sources -- [source] do
+      [next | _] -> "#{drop} to use #{source_name(next)}.\n"
+      [] -> "#{drop}, then run jurisdictional login.\n"
+    end
+  end
+
+  defp refused_fix(_source, _sources), do: "Run jurisdictional login.\n"
+
+  defp source_name(:flag), do: "--token"
+  defp source_name(:env), do: "JURISDICTIONAL_TOKEN in your environment"
+  defp source_name(:login), do: "jurisdictional login (~/.jurisdictional/credentials.json)"
+  defp source_name(:token_file), do: "~/.jurisdictional/token"
 
   defp refuse_token_save(code, opts, %{save: dir}) when is_binary(dir) do
     write(opts, :stderr, "not saving a response that contains a token\n")
